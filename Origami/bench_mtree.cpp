@@ -149,7 +149,7 @@ void kway_merge_worker(ui64 t_idx, ui n_threads, ui n_cores, origami_merge_tree:
 		else coreid = ((coreid % n_cores) << 1) + 1;
 		SetThreadAffinityMask(GetCurrentThread(), 1 << coreid);
 	}
-	FOR(i, 10, 1) {
+	FOR(i, 1e9, 1) {
 		kway_tree->merge(_X, _endX, C, tot_n, l1_buff_n, l2_buff_n, interimBuf, K);
 		kway_merges_done.fetch_add(1, std::memory_order_relaxed);
 	}
@@ -184,7 +184,7 @@ void mtree_multi_thread(ui n_threads, ui n_cores, int choice = 0, ui writer_type
 		if (K_pow & 1) kway_tree[i] = new origami_merge_tree::MergeTreeOdd<Reg, Item>(); 
 		else kway_tree[i] = new origami_merge_tree::MergeTreeEven<Reg, Item>();
 		// Allocating less memory per thread seems to cause a fault
-		Item *per_thread_interim_buf = (Item*)VALLOC(l1_buff_n * sizeof(Item) * 4);
+		Item *per_thread_interim_buf = (Item*)VALLOC(l2_buff_n * sizeof(Item) * 8);
 		// TODO(): Why does merge_init rely on page boundary alignment
 		kway_tree[i]->merge_init(K, per_thread_interim_buf, l1_buff_n, l2_buff_n);
 	}
@@ -293,7 +293,7 @@ void mtree_multi_thread_test(int argc, char** argv) {
 	ui K = 4, l1_buff_n_pow = 12, l2_buff_n_pow = 12;
 	if (argc >= 6)
 		K = atoi(argv[1]), l1_buff_n_pow = atoi(argv[2]), l2_buff_n_pow = atoi(argv[3]), n_threads = atoi(argv[4]), n_cores = atoi(argv[5]);
-	mtree_multi_thread<Regtype, Itemtype, NREG, true, true>(n_threads, n_cores, choice, writer_type, K, (1LU << l1_buff_n_pow), (1LU << l2_buff_n_pow));
+	mtree_multi_thread<Regtype, Itemtype, NREG, false, false>(n_threads, n_cores, choice, writer_type, K, (1LU << l1_buff_n_pow), (1LU << l2_buff_n_pow));
 }
 
 int main(int argc, char** argv)
