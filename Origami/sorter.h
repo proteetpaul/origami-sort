@@ -26,7 +26,13 @@
 #include "Partition.h"
 #include <fstream>
 #include <mutex>
+#include <condition_variable>
+#include <atomic>
+#ifndef _WIN32
+#include <pthread.h>
+#endif
 
+#define PHASE_3
 
 namespace origami_sorter {
 
@@ -3940,9 +3946,15 @@ namespace origami_sorter {
 	}
 
 	ui _M;
-	__int64 phase1_2_curr_job_id;
+	std::atomic<__int64> phase1_2_curr_job_id;
 	__int64 phase1_2_jobs_tot;
+#ifdef _WIN32
 	HANDLE phase1_2_event, phase1_2_sync;
+#else
+	std::condition_variable phase1_2_cv;
+	std::mutex phase1_2_mutex;
+	bool phase1_2_ready;
+#endif
 	const ui MAX_PARTITIONS = 8192;
 	const ui MAX_STREAMS = 256;
 	void*** p, ** pout;
@@ -3951,9 +3963,15 @@ namespace origami_sorter {
 	template <typename Item>
 	std::queue<kway_merge_job<Item>*> jobQueue;
 #ifdef PHASE_3
+#ifdef _WIN32
 	CRITICAL_SECTION cs;
+#else
+	std::mutex cs;
+#endif
 #endif
 	std::mutex mtx2;
+	std::condition_variable jobQueue_cv;
+	bool phase4_jobs_complete = false;
 	pthread_barrier_t barrier;
 
 #ifdef PHASE_3
@@ -3970,7 +3988,14 @@ namespace origami_sorter {
 		if (coreid < n_threads) {
 			if (coreid < n_cores) coreid <<= 1;
 			else coreid = ((coreid % n_cores) << 1) + 1;
+#ifdef _WIN32
 			SetThreadAffinityMask(GetCurrentThread(), 1LLU << coreid);
+#else
+			cpu_set_t cpuset;
+			CPU_ZERO(&cpuset);
+			CPU_SET(coreid, &cpuset);
+			pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+#endif
 		}
 
 		constexpr ui l1_buff_n = MT_L1_BUFF_N;	 
@@ -3989,9 +4014,19 @@ namespace origami_sorter {
 		// do phase 1+2
 		if (t_idx < n_cores) {
 			while (1) {
-				__int64 phase1_2_job = InterlockedIncrement64(&phase1_2_curr_job_id);
+				__int64 phase1_2_job = phase1_2_curr_job_id.fetch_add(1) + 1;
 				if (phase1_2_job >= phase1_2_jobs_tot_loc) {
-					if (phase1_2_job == phase1_2_jobs_tot_loc) SetEvent(phase1_2_event);
+					if (phase1_2_job == phase1_2_jobs_tot_loc) {
+#ifdef _WIN32
+						SetEvent(phase1_2_event);
+#else
+						{
+							std::lock_guard<std::mutex> lock(phase1_2_mutex);
+							phase1_2_ready = true;
+						}
+						phase1_2_cv.notify_all();
+#endif
+					}
 					break;
 				}
 				//printf("Thread %3lu doing job %d\n", t_idx, phase1_2_job);
@@ -4001,9 +4036,10 @@ namespace origami_sorter {
 
 				phase2_sort<Item, Reg, P1_NREG, P1_N, P1_SWITCH, P2_MERGE_UNROLL, P2_MERGE_NREG_1x, P2_MERGE_NREG_2x, P2_MERGE_NREG_3x>(src, dst, src + Y_loc, Y_loc);
 #ifdef PHASE_3
-				EnterCriticalSection(&cs);
-				phase3_Q0_loc->push(phase1_2_job);
-				LeaveCriticalSection(&cs);
+				{
+					std::lock_guard<std::mutex> lock(cs);
+					phase3_Q0_loc->push(phase1_2_job);
+				}
 #endif
 			}
 		}
@@ -4036,13 +4072,22 @@ namespace origami_sorter {
 			tree->merge_init(phase3_way, interim_buf, l1_buff_n, l2_buff_n);
 			
 			while (1) {
-				EnterCriticalSection(&cs);
-				if (phase3_this_Q->size() >= phase3_way) {
-					FOR(j, phase3_way, 1) {
-						phase3_job_ids[j] = phase3_this_Q->front();
-						phase3_this_Q->pop();
+				{
+					std::lock_guard<std::mutex> lock(cs);
+					if (phase3_this_Q->size() >= phase3_way) {
+						FOR(j, phase3_way, 1) {
+							phase3_job_ids[j] = phase3_this_Q->front();
+							phase3_this_Q->pop();
+						}
+					} else {
+						// Q does not have enough jobs - check if all jobs are done
+						__int64 curr_job_id = *phase3_curr_job_id_loc;
+						if (curr_job_id >= n_jobs - 1) {
+							break;
+						}
+						continue;
 					}
-					LeaveCriticalSection(&cs);
+				}
 
 					// merge
 					FOR(j, phase3_way, 1) {
@@ -4051,7 +4096,7 @@ namespace origami_sorter {
 						X[j] = p;
 						endX[j] = p + prev_sort_n;
 					}
-					__int64 curr_job_id = InterlockedIncrement64(phase3_curr_job_id_loc);
+					__int64 curr_job_id = __atomic_add_fetch(phase3_curr_job_id_loc, 1, __ATOMIC_RELAXED);
 
 					Item* pout = dst + curr_job_id * merged_n;
 
@@ -4066,20 +4111,11 @@ namespace origami_sorter {
 					LeaveCriticalSection(&cs);*/
 					
 					if (i != phase3_iters_loc - 1) {
-						EnterCriticalSection(&cs);
-						phase3_next_Q->push(curr_job_id);
-						LeaveCriticalSection(&cs);
+						{
+							std::lock_guard<std::mutex> lock(cs);
+							phase3_next_Q->push(curr_job_id);
+						}
 					}
-				}
-				else {
-					// Q does not have enough jobs
-					LeaveCriticalSection(&cs);
-					// check to see all jobs are done in this level
-					__int64 curr_job_id = *phase3_curr_job_id_loc;
-					if (curr_job_id >= n_jobs - 1)
-						break;
-					SwitchToThread();
-				}
 			}
 			delete tree;
 			prev_sort_n = merged_n;
@@ -4150,10 +4186,23 @@ namespace origami_sorter {
 		// 4.3 Phase 4.3 -> push jobs in Q
 		FOR_INIT(i, (partition_idx_base + 1), (partition_idx_base + n_partitions_per_thread + 1), 1) {
 			kway_merge_job<Item>* job = new kway_merge_job<Item>(p_local[i - 1], p_local[i], pout_local[i - 1], n_per_partition);
-			std::lock_guard<std::mutex> lock {mtx2};
-			jobQueue<Item>.push(job);
+			{
+				std::lock_guard<std::mutex> lock {mtx2};
+				jobQueue<Item>.push(job);
+			}
+			jobQueue_cv.notify_one();  // Notify waiting threads that a job is available
 		}
 		printf("Thread %3lu Phase 4.3 done, Job Q size: %lu\n", t_idx, jobQueue<Item>.size());
+		
+		// Barrier to ensure all threads have finished pushing jobs before any thread starts processing
+		pthread_barrier_wait(&barrier);
+		
+		// Mark that all jobs have been pushed (only first thread to reach barrier needs to do this)
+		if (t_idx == 0) {
+			std::lock_guard<std::mutex> lock {mtx2};
+			phase4_jobs_complete = true;
+			jobQueue_cv.notify_all();
+		}
 
 		// 4.4 Phase 4.4 -> pop and work on jobs
 		origami_merge_tree::MergeTree<Reg, Item>* tree = nullptr;
@@ -4164,12 +4213,17 @@ namespace origami_sorter {
 		kway_merge_job<Item>* job = nullptr;
 		while (1) {
 			std::unique_lock<std::mutex> lock {mtx2};
+			// Wait until queue has jobs or all jobs have been pushed and queue is empty
+			jobQueue_cv.wait(lock, [] { return jobQueue<Item>.size() > 0 || (phase4_jobs_complete && jobQueue<Item>.size() == 0); });
+			
 			if (jobQueue<Item>.size() > 0) {
 				job = jobQueue<Item>.front(); jobQueue<Item>.pop();
 				//print_job(job, M_loc);
 				Item* _p = job->out; ui64 _n = job->tot;
-				lock.release();
+				lock.unlock();
 				tree->merge(job->X, job->endX, job->out, job->tot, l1_buff_n, l2_buff_n, interim_buf, M_loc);
+				// Notify other threads that a job was processed
+				jobQueue_cv.notify_one();
 				// DEBUG **********
 				//printf("Sort checker by th: %3lu @ [%llX %llX]\n", t_idx, _p, _p + _n); 
 				//if (!SortCorrectnessChecker(_p, _n)) {
@@ -4192,7 +4246,8 @@ namespace origami_sorter {
 				//LeaveCriticalSection(&cs2);
 			}
 			else {
-				lock.release();
+				// Queue is empty and all jobs have been pushed - we're done
+				lock.unlock();
 				break;
 			}
 		}
@@ -4208,12 +4263,22 @@ namespace origami_sorter {
 		ui n_partitions = n_threads * 16;
 		std::thread** threads = new std::thread * [n_threads];
 		_M = std::max(min_k, n_threads);									// merge in phase 4
+		phase4_jobs_complete = false;  // Reset flag for this sort operation
+		// Clear job queue from any previous sort operations
+		while (!jobQueue<Item>.empty()) {
+			delete jobQueue<Item>.front();
+			jobQueue<Item>.pop();
+		}
 
 		constexpr ui64 Y = P2_N;
 		ui Y_pow = (ui)(log2(Y));
 		ui phase1_pow = (ui)(log2(P1_N));
 		phase1_2_jobs_tot = n_items / Y;
+#ifdef _WIN32
 		phase1_2_event = CreateEvent(NULL, true, false, NULL);		// manual reset, initially false
+#else
+		phase1_2_ready = false;
+#endif
 		phase1_2_curr_job_id = -1;
 
 #ifdef PHASE_3
@@ -4274,7 +4339,14 @@ namespace origami_sorter {
 		hrc::time_point st = hrc::now();
 		FOR(t, n_cores, 1) threads[t] = new std::thread(sort_multi_thread_worker<Item, Reg>, t, Y, d, out, n_per_thread, n_threads, n_cores, n_partitions, (Item*)((char*)kway_buf + t * MB(8)));
 		if (n_threads > n_cores) {
+#ifdef _WIN32
 			WaitForSingleObject(phase1_2_event, INFINITE);
+#else
+			{
+				std::unique_lock<std::mutex> lock(phase1_2_mutex);
+				phase1_2_cv.wait(lock, [] { return phase1_2_ready; });
+			}
+#endif
 			FOR_INIT(t, n_cores, n_threads, 1) threads[t] = new std::thread(sort_multi_thread_worker<Item, Reg>, t, Y, d, out, n_per_thread, n_threads, n_cores, n_partitions, (Item*)((char*)kway_buf + t * MB(8)));
 		}
 		FOR(t, n_threads, 1) threads[t]->join();
@@ -4284,7 +4356,9 @@ namespace origami_sorter {
 
 		// cleanup
 		pthread_barrier_destroy(&barrier);
+#ifdef _WIN32
 		CloseHandle(phase1_2_event);
+#endif
 		FOR(t, n_threads, 1) delete threads[t];
 		delete[] threads;
 #ifdef PHASE_4

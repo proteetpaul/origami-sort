@@ -293,7 +293,7 @@ void mtree_multi_thread_test(int argc, char** argv) {
 	ui K = 4, l1_buff_n_pow = 12, l2_buff_n_pow = 12;
 	if (argc >= 6)
 		K = atoi(argv[1]), l1_buff_n_pow = atoi(argv[2]), l2_buff_n_pow = atoi(argv[3]), n_threads = atoi(argv[4]), n_cores = atoi(argv[5]);
-	mtree_multi_thread<Regtype, Itemtype, NREG, false, false>(n_threads, n_cores, choice, writer_type, K, (1LU << l1_buff_n_pow), (1LU << l2_buff_n_pow));
+	mtree_multi_thread<Regtype, Itemtype, NREG, false, true>(n_threads, n_cores, choice, writer_type, K, (1LU << l1_buff_n_pow), (1LU << l2_buff_n_pow));
 }
 
 int main(int argc, char** argv)

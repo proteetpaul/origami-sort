@@ -26,7 +26,7 @@
 
 template<typename Reg, typename Item>
 void sort_bench(ui writer_type, int argc, char** argv) {
-//#define STD_CORRECTNESS
+#define STD_CORRECTNESS
 	if (argc < 3) {
 		printf("sort_bench takes the following arguments: dataset size (2^input) and num threads");
 		exit(1);
@@ -54,10 +54,9 @@ void sort_bench(ui writer_type, int argc, char** argv) {
 	Item* end = data + n_items;
 	Item* output = (Item*)VALLOC(size);
 	Item* data_back = nullptr;
-	Item* kway_buf = nullptr;
 	ui64 kway_buf_size = MB(256);
+	Item* kway_buf = (Item*)VALLOC(kway_buf_size);;
 	if (min_k > 2) {
-		kway_buf = (Item*)VALLOC(kway_buf_size);
 		memset(kway_buf, 0, kway_buf_size);
 	}
 
@@ -71,7 +70,7 @@ void sort_bench(ui writer_type, int argc, char** argv) {
 	}
 #ifdef STD_CORRECTNESS
 	printf("Sorting with std::sort ... ");
-	Item* sorted = (Item*)VirtualAlloc(NULL, size, MEM_COMMIT, PAGE_READWRITE); 
+	Item* sorted = (Item*)malloc(size); 
 	memcpy(sorted, data, size);
 	hrc::time_point st1 = hrc::now();
 	sort_every(sorted, n_items, n_items);
@@ -106,7 +105,7 @@ void sort_bench(ui writer_type, int argc, char** argv) {
 		
 		hrc::time_point en1 = hrc::now();
 
-		printf("\r                               \r");
+		// printf("\r                               \r");
 
 		double el = ELAPSED(st1, en1);
 		double sp = double(n_items) / el / 1e6;
@@ -118,7 +117,7 @@ void sort_bench(ui writer_type, int argc, char** argv) {
 			printf("Correctness error @ %llu\n", i);
 			exit(1);
 		}
-		printf("done\r                                                                    \r");
+		printf("done\n");
 #else 
 		if (!sort_correctness_checker(o, n_items)) {
 			printf("Correctness error @ %llu\n", i);
@@ -127,7 +126,7 @@ void sort_bench(ui writer_type, int argc, char** argv) {
 			//exit(1);
 		}
 #endif
-		printf("\rIter: %llu / %llu", i + 1, repeat);
+		printf("\nter: %llu / %llu", i + 1, repeat);
 	}
 	avgS /= repeat;
 	printf("\nSpeed: %.2f M keys/sec\n", avgS);

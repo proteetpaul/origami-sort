@@ -3020,7 +3020,6 @@ public:
 		//ui LEVELS_4WAY, NODES;
 
 		FORCEINLINE void merge_init(ui WAY, Item* buf, ui buf_n, ui l2_buf_n) override {
-			Merge4Way<Reg, Item, external>** nodes_left = this->nodes;
 			Item** bufptrs1 = this->bufptrs, ** bufptrsEnd1 = this->bufptrsEnd;
 			const ui HALF_WAY = WAY >> 1;
 			this->LEVELS = (ui)(log2(HALF_WAY)) + 1;
@@ -3028,7 +3027,10 @@ public:
 			this->LEVELS_4WAY = this->LEVELS >> 1;
 			this->NODES = 0;
 			FOR(i, this->LEVELS_4WAY, 1) this->NODES += pow(4, i);
-			nodes_left = new Merge4Way<Reg, Item, external> * [this->NODES];
+			// Ensure at least 1 node for WAY=2 case
+			if (this->NODES == 0) this->NODES = 1;
+			Merge4Way<Reg, Item, external>** nodes_left = new Merge4Way<Reg, Item, external> * [this->NODES];
+			this->nodes = nodes_left;
 			nodes_right = new Merge4Way<Reg, Item, external> * [this->NODES];
 			FOR(i, this->NODES, 1) {
 				nodes_left[i] = new Merge4Way<Reg, Item, external>();
