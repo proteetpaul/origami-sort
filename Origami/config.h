@@ -246,7 +246,7 @@
 
 #else 
 	using Itemtype = KeyValue<i64, i64>;
-#define _P1_NREG			128
+#define _P1_NREG			32
 #define _P1_SWITCH			64
 #define _P1_N				512
 #define _P2_MERGE_UNROLL	3

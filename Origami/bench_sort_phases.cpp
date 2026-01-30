@@ -22,6 +22,7 @@
 #include "utils.h"		
 #include "merge_utils.h"
 #include "sorter.h"
+#include <cstdlib>
 #include <iostream>
 
 template <typename Item, typename Reg>
@@ -624,7 +625,9 @@ public:
 		printf("Running mcmerge test with %d registers, %dx unroll ... \n", NREG, UNROLL);
 
 		constexpr ui64 n = NREG * ItemsPerReg * UNROLL;
-		Item* data = new Item[n];
+		Item* data; void *ptr;
+		posix_memalign(&ptr, 4096, n * sizeof(Item));
+		data = (Item*)ptr;
 		origami_utils::random_writer<Item>(data, n);
 
 		constexpr ui64 repeat = 1e9;			// NOTE: if we want to check correctness, we should run one iteration only
@@ -745,12 +748,10 @@ public:
 
 			origami_utils::load<Reg>(a0, d2 + 0); origami_utils::load<Reg>(a1, d2 + 1); origami_utils::load<Reg>(a2, d2 + 2); origami_utils::load<Reg>(a3, d2 + 3); origami_utils::load<Reg>(a4, d2 + 4); origami_utils::load<Reg>(a5, d2 + 5); origami_utils::load<Reg>(a6, d2 + 6); origami_utils::load<Reg>(a7, d2 + 7); origami_utils::load<Reg>(a8, d2 + 8); origami_utils::load<Reg>(a9, d2 + 9); origami_utils::load<Reg>(a10, d2 + 10); origami_utils::load<Reg>(a11, d2 + 11); origami_utils::load<Reg>(a12, d2 + 12); origami_utils::load<Reg>(a13, d2 + 13); origami_utils::load<Reg>(a14, d2 + 14); origami_utils::load<Reg>(a15, d2 + 15);
 			origami_utils::load<Reg>(a16, d2 + 16); origami_utils::load<Reg>(a17, d2 + 17); origami_utils::load<Reg>(a18, d2 + 18); origami_utils::load<Reg>(a19, d2 + 19); origami_utils::load<Reg>(a20, d2 + 20); origami_utils::load<Reg>(a21, d2 + 21); origami_utils::load<Reg>(a22, d2 + 22); origami_utils::load<Reg>(a23, d2 + 23); origami_utils::load<Reg>(a24, d2 + 24); origami_utils::load<Reg>(a25, d2 + 25); origami_utils::load<Reg>(a26, d2 + 26); origami_utils::load<Reg>(a27, d2 + 27); origami_utils::load<Reg>(a28, d2 + 28); origami_utils::load<Reg>(a29, d2 + 29); origami_utils::load<Reg>(a30, d2 + 30); origami_utils::load<Reg>(a31, d2 + 31);
-
 			origami_sorter::in_register_sort8<Item, Reg>(a0, a1, a2, a3, a4, a5, a6, a7);
 			origami_sorter::in_register_sort8<Item, Reg>(a8, a9, a10, a11, a12, a13, a14, a15);
 			origami_sorter::in_register_sort8<Item, Reg>(a16, a17, a18, a19, a20, a21, a22, a23);
 			origami_sorter::in_register_sort8<Item, Reg>(a24, a25, a26, a27, a28, a29, a30, a31);
-
 			// now perform the merges
 			hrc::time_point st, en;
 			double el;
@@ -822,7 +823,9 @@ public:
 		printf("Running mrmerge test with %d registers, %dx unroll ... \n", NREG, UNROLL);
 
 		constexpr ui64 n = NREG * ItemsPerReg * UNROLL;
-		Item* data = new Item[n];
+		Item* data; void *ptr;
+		posix_memalign(&ptr, 4096, n * sizeof(Item));
+		data = (Item*)ptr;
 		origami_utils::random_writer<Item>(data, n);
 		// prepare for merge --> sort every W (SIMD width) keys
 		sort_every<Item>(data, n, ItemsPerReg);
@@ -1166,11 +1169,11 @@ void phase1_matrix_merge_test() {
 		InRegisterTest<Item, Reg> irt;
 		// col SWAP / mcmerge
 		//irt.mcmerge_test<16, 2>();				// 16 registers
-		irt.template mcmerge_test<32, 1>();					// 32 x W matrix
+		// irt.template mcmerge_test<32, 1>();					// 32 x W matrix
 
 		//  SWAP / mrmerge
 		//irt.mrmerge_test<16, 2>();
-		irt.template mrmerge_test<32, 1>();
+		irt.template mrmerge_test<16, 1>();
 	}
 }
 
@@ -1633,7 +1636,7 @@ int main(int argc, char** argv) {
 // #define PHASE2_SORT
 
 //#define PHASE3_SORT
-#define PHASE4_SORT
+#define PHASE1_MATRIX_MERGES
 
 #ifdef PHASE1_IN_REG_SORT
 	phase1_in_register_sort_test<Regtype, Itemtype>();

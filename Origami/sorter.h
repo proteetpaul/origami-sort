@@ -24,6 +24,7 @@
 #include "merge_tree.h"
 #include "merger.h"
 #include "Partition.h"
+#include <cassert>
 #include <fstream>
 #include <mutex>
 #include <condition_variable>
@@ -3836,7 +3837,7 @@ namespace origami_sorter {
 
 	// ----- Phase 2-3: large sort
 	template <typename Item, typename Reg, ui P1_NREG = 32, ui P1_N = 16, ui P1_SWITCH = 32, ui P2_MERGE_UNROLL, ui P2_MERGE_NREG_1x, ui P2_MERGE_NREG_2x, ui P2_MERGE_NREG_3x>
-	FORCEINLINE Item* phase2_sort(Item* d, Item* tmp_buf, Item* end, ui64 sort_size, Item* d_back = nullptr) {
+	Item* phase2_sort(Item* d, Item* tmp_buf, Item* end, ui64 sort_size, Item* d_back = nullptr) {
 		d_back = d_back != nullptr ? d_back : d;
 		Item* d2 = d;
 		Item* d3 = d_back;
@@ -3844,7 +3845,7 @@ namespace origami_sorter {
 		// phase-1
 		constexpr ui P1_INC = P1_NREG * sizeof(Reg) / sizeof(Item);
 		while (d2 < end) {
-			phase1_sort<Item, Reg, P1_NREG, P1_N, P1_SWITCH>(d2);
+			phase1_sort<Item, Reg, P1_NREG, P1_INC, P1_SWITCH>(d2);
 			d2 += P1_INC; 
 			//_mm_prefetch((char*)(d2 + 512), _MM_HINT_T2);		// -> hurts performance
 		}
@@ -3856,7 +3857,7 @@ namespace origami_sorter {
 	}
 
 	template <typename Item, typename Reg, ui P1_NREG = _P1_NREG, ui P1_N = _P1_N, ui P1_SWITCH = _P1_SWITCH, ui P2_N = _P2_N, ui P2_MERGE_UNROLL = _P2_MERGE_UNROLL, ui P2_MERGE_NREG_1x = _P2_MERGE_NREG_1x, ui P2_MERGE_NREG_2x = _P2_MERGE_NREG_2x, ui P2_MERGE_NREG_3x = _P2_MERGE_NREG_3x, ui P3_MERGE_UNROLL = _P3_MERGE_UNROLL, ui P3_MERGE_NREG_1x = _P3_MERGE_NREG_1x, ui P3_MERGE_NREG_2x = _P3_MERGE_NREG_2x, ui P3_MERGE_NREG_3x = _P3_MERGE_NREG_3x>
-	FORCEINLINE Item* sort_single_thread(Item* d, Item* tmp_buf, Item* end, ui64 sort_n, ui min_k = 2, Item* interim_buf = nullptr) {
+	Item* sort_single_thread(Item* d, Item* tmp_buf, Item* end, ui64 sort_n, ui min_k = 2, Item* interim_buf = nullptr) {
 		ui64 n_items = end - d;
 		Item* src = d;
 		Item* dst = tmp_buf;
@@ -3982,79 +3983,19 @@ namespace origami_sorter {
 	__int64 phase3_curr_job_id[PHASE3_ITERS_MAX];
 #endif
 
-	template <typename Item, typename Reg, ui P1_NREG = _P1_NREG, ui P1_N = _P1_N, ui P1_SWITCH = _P1_SWITCH, ui P2_N = _P2_N, ui P2_MERGE_UNROLL = _P2_MERGE_UNROLL, ui P2_MERGE_NREG_1x = _P2_MERGE_NREG_1x, ui P2_MERGE_NREG_2x = _P2_MERGE_NREG_2x, ui P2_MERGE_NREG_3x = _P2_MERGE_NREG_3x, ui MT_L1_BUFF_N = _MT_L1_BUFF_N, ui MT_L2_BUFF_N = _MT_L2_BUFF_N>
-	void sort_multi_thread_worker(ui t_idx, ui64 Y, Item* d, Item* out, ui64 n_per_thread, ui n_threads, ui n_cores, ui n_partitions, Item* interim_buf) {
-		int coreid = t_idx;
-		if (coreid < n_threads) {
-			if (coreid < n_cores) coreid <<= 1;
-			else coreid = ((coreid % n_cores) << 1) + 1;
-#ifdef _WIN32
-			SetThreadAffinityMask(GetCurrentThread(), 1LLU << coreid);
-#else
-			cpu_set_t cpuset;
-			CPU_ZERO(&cpuset);
-			CPU_SET(coreid, &cpuset);
-			pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
-#endif
-		}
-
+	// set to noinline for profiling
+	template <typename Item, typename Reg, ui MT_L1_BUFF_N = _MT_L1_BUFF_N, ui MT_L2_BUFF_N = _MT_L2_BUFF_N>
+	NOINLINE void sort_multi_thread_phase3(ui t_idx, ui64 Y_loc, Item** src, Item** dst, ui64& prev_sort_n, Item* interim_buf) {
+#ifdef PHASE_3
 		constexpr ui l1_buff_n = MT_L1_BUFF_N;	 
-		constexpr ui l2_buff_n = MT_L2_BUFF_N;		 
-
-		ui M_loc = _M;
-		ui M_pow_loc = (ui)(log2(M_loc));
-		ui64 Y_loc = Y;
-		__int64 phase1_2_jobs_tot_loc = phase1_2_jobs_tot;
-
-	#ifdef PHASE_3
-		std::queue<ui>* phase3_Q0_loc = &phase3_Q[0];
-	#endif
-		Item* src, * dst;
-
-		// do phase 1+2
-		if (t_idx < n_cores) {
-			while (1) {
-				__int64 phase1_2_job = phase1_2_curr_job_id.fetch_add(1) + 1;
-				if (phase1_2_job >= phase1_2_jobs_tot_loc) {
-					if (phase1_2_job == phase1_2_jobs_tot_loc) {
-#ifdef _WIN32
-						SetEvent(phase1_2_event);
-#else
-						{
-							std::lock_guard<std::mutex> lock(phase1_2_mutex);
-							phase1_2_ready = true;
-						}
-						phase1_2_cv.notify_all();
-#endif
-					}
-					break;
-				}
-				//printf("Thread %3lu doing job %d\n", t_idx, phase1_2_job);
-				ui64 offset = phase1_2_job * Y_loc;
-				src = d + offset;
-				dst = out + offset;
-
-				phase2_sort<Item, Reg, P1_NREG, P1_N, P1_SWITCH, P2_MERGE_UNROLL, P2_MERGE_NREG_1x, P2_MERGE_NREG_2x, P2_MERGE_NREG_3x>(src, dst, src + Y_loc, Y_loc);
-#ifdef PHASE_3
-				{
-					std::lock_guard<std::mutex> lock(cs);
-					phase3_Q0_loc->push(phase1_2_job);
-				}
-#endif
-			}
-		}
-
-		// Phase 3
-#ifdef PHASE_3
+		constexpr ui l2_buff_n = MT_L2_BUFF_N;
 		//printf("Thread %3lu Phase 3 begin ... \n", t_idx);
 		const ui phase3_iters_loc = phase3_iters;
 		ui phase3_job_ids[2048];
 		Item* X[2048], * endX[2048];
-		ui64 prev_sort_n = Y_loc;
-
-		ui p2_iters = (ui)(log2(P2_N) - log2(P1_N));
-		src = (p2_iters & 1) ? out : d;	
-		dst = (p2_iters & 1) ? d : out;	
+		if (t_idx == 0) {
+			printf("Phase 3 iters: %d\n", phase3_iters_loc);
+		}
 
 		FOR(i, phase3_iters_loc, 1) {
 			std::queue<ui>* phase3_this_Q = &phase3_Q[i];
@@ -4062,6 +4003,9 @@ namespace origami_sorter {
 			ui phase3_way_pow_loc = phase3_ways_pow[i];
 			ui phase3_way = 1 << phase3_way_pow_loc;
 			const ui64 merged_n = phase3_way * prev_sort_n;
+			if (t_idx == 0) {
+				printf("Ways: %d\nMerged_n: %lu\n", phase3_way, merged_n);
+			}
 			const ui n_jobs = phase3_n_jobs[i];
 			__int64* phase3_curr_job_id_loc = &phase3_curr_job_id[i];
 
@@ -4089,45 +4033,41 @@ namespace origami_sorter {
 					}
 				}
 
-					// merge
-					FOR(j, phase3_way, 1) {
-						ui job_id = phase3_job_ids[j];
-						Item* p = src + job_id * prev_sort_n;
-						X[j] = p;
-						endX[j] = p + prev_sort_n;
-					}
-					__int64 curr_job_id = __atomic_add_fetch(phase3_curr_job_id_loc, 1, __ATOMIC_RELAXED);
+				// merge
+				FOR(j, phase3_way, 1) {
+					ui job_id = phase3_job_ids[j];
+					Item* p = *src + job_id * prev_sort_n;
+					X[j] = p;
+					endX[j] = p + prev_sort_n;
+				}
+				__int64 curr_job_id = __atomic_add_fetch(phase3_curr_job_id_loc, 1, __ATOMIC_RELAXED);
 
-					Item* pout = dst + curr_job_id * merged_n;
+				Item* pout = *dst + curr_job_id * merged_n;
 
-					// *** DEBUG
-					/*EnterCriticalSection(&cs);
-					printf("Th %u %d-way merging %lu keys ... ", t_idx, phase3_way, merged_n);
-					*/
- 					tree->merge(X, endX, pout, merged_n, l1_buff_n, l2_buff_n, interim_buf, phase3_way);
-					/*printf("done\n");
-					printf("Checking correctness ... ");
-					printf("done\n");
-					LeaveCriticalSection(&cs);*/
-					
-					if (i != phase3_iters_loc - 1) {
-						{
-							std::lock_guard<std::mutex> lock(cs);
-							phase3_next_Q->push(curr_job_id);
-						}
+				
+				tree->merge(X, endX, pout, merged_n, l1_buff_n, l2_buff_n, interim_buf, phase3_way);
+				
+				if (i != phase3_iters_loc - 1) {
+					{
+						std::lock_guard<std::mutex> lock(cs);
+						phase3_next_Q->push(curr_job_id);
 					}
+				}
 			}
 			delete tree;
 			prev_sort_n = merged_n;
 
 			// swap
-			Item* tmp = src; src = dst; dst = tmp;
+			Item* tmp = *src; *src = *dst; *dst = tmp;
 		}
-
 #endif
+	}
 
-		// Phase 4
+	template <typename Item, typename Reg, ui MT_L1_BUFF_N = _MT_L1_BUFF_N, ui MT_L2_BUFF_N = _MT_L2_BUFF_N>
+	void sort_multi_thread_phase4(ui t_idx, ui n_partitions, ui n_threads, ui64 n_per_thread, ui M_loc, ui M_pow_loc, Item* interim_buf) {
 #ifdef PHASE_4
+		constexpr ui l1_buff_n = MT_L1_BUFF_N;	 
+		constexpr ui l2_buff_n = MT_L2_BUFF_N;
 		// need synchronization at this point
 		pthread_barrier_wait(&barrier);
 		printf("Thread %3lu beginning phase 4\n", t_idx);
@@ -4137,11 +4077,13 @@ namespace origami_sorter {
 		const ui64 n_per_partition = n_per_thread * n_threads / n_partitions;
 		const ui n_per_stream_per_partition = n_per_partition / M_loc;
 		const ui n_per_thread_per_stream = n_per_thread / M_loc;
-		printf("n_per_partition: %ld\n", n_per_partition);
-		printf("M_loc: %d\n", M_loc);
-		printf("n_partitions: %d\n", n_partitions);
-		printf("n_per_stream_per_partition: %d\n", n_per_stream_per_partition);
-		printf("n_per_thread_per_stream: %d\n", n_per_thread_per_stream);
+		if (t_idx == 0) {
+			printf("n_per_partition: %ld\n", n_per_partition);
+			printf("M_loc: %d\n", M_loc);
+			printf("n_partitions: %d\n", n_partitions);
+			printf("n_per_stream_per_partition: %d\n", n_per_stream_per_partition);
+			printf("n_per_thread_per_stream: %d\n", n_per_thread_per_stream);
+		}
 
 		Item*** p_local = (Item***)p;
 		Item*** p_tmp_local = (Item***)p_tmp;
@@ -4165,7 +4107,7 @@ namespace origami_sorter {
 		// wait for all threads to finish
 		pthread_barrier_wait(&barrier);
 
-		printf("Thread %3lu Phase 4.1 done\n", t_idx);
+		// printf("Thread %3lu Phase 4.1 done\n", t_idx);
 
 		// 4.2 Phase 4.2 -> parallel partitioning
 		memcpy(p_local[partition_idx_base], p_tmp_local[t_idx], M_loc * sizeof(Item*));
@@ -4181,7 +4123,7 @@ namespace origami_sorter {
 			partition_templated::Partition_Ptrs(L, R, S, M_loc);
 			memcpy(p_local[partition_idx], S, sizeof(Item*) * M_loc);
 		}
-		printf("Thread %3lu Phase 4.2 done\n", t_idx);
+		// printf("Thread %3lu Phase 4.2 done\n", t_idx);
 
 		// 4.3 Phase 4.3 -> push jobs in Q
 		FOR_INIT(i, (partition_idx_base + 1), (partition_idx_base + n_partitions_per_thread + 1), 1) {
@@ -4192,7 +4134,7 @@ namespace origami_sorter {
 			}
 			jobQueue_cv.notify_one();  // Notify waiting threads that a job is available
 		}
-		printf("Thread %3lu Phase 4.3 done, Job Q size: %lu\n", t_idx, jobQueue<Item>.size());
+		// printf("Thread %3lu Phase 4.3 done, Job Q size: %lu\n", t_idx, jobQueue<Item>.size());
 		
 		// Barrier to ensure all threads have finished pushing jobs before any thread starts processing
 		pthread_barrier_wait(&barrier);
@@ -4251,11 +4193,79 @@ namespace origami_sorter {
 				break;
 			}
 		}
-		printf("Thread %3lu, Phase 4.4 done\n", t_idx);
+		// printf("Thread %3lu, Phase 4.4 done\n", t_idx);
 
 		tree->merge_cleanup();
 		delete tree;
-#endif	// PHASE 
+#endif	// PHASE_4
+	}
+
+	template <typename Item, typename Reg, ui P1_NREG = _P1_NREG, ui P1_N = _P1_N, ui P1_SWITCH = _P1_SWITCH, ui P2_N = _P2_N, ui P2_MERGE_UNROLL = _P2_MERGE_UNROLL, ui P2_MERGE_NREG_1x = _P2_MERGE_NREG_1x, ui P2_MERGE_NREG_2x = _P2_MERGE_NREG_2x, ui P2_MERGE_NREG_3x = _P2_MERGE_NREG_3x, ui MT_L1_BUFF_N = _MT_L1_BUFF_N, ui MT_L2_BUFF_N = _MT_L2_BUFF_N>
+	void sort_multi_thread_worker(ui t_idx, ui64 Y, Item* d, Item* out, ui64 n_per_thread, ui n_threads, ui n_cores, ui n_partitions, Item* interim_buf) {
+		int coreid = t_idx;
+		if (coreid < n_threads) {
+			if (coreid < n_cores) coreid <<= 1;
+			else coreid = ((coreid % n_cores) << 1) + 1;
+
+			cpu_set_t cpuset;
+			CPU_ZERO(&cpuset);
+			CPU_SET(coreid, &cpuset);
+			pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+		}
+
+		constexpr ui l1_buff_n = MT_L1_BUFF_N;	 
+		constexpr ui l2_buff_n = MT_L2_BUFF_N;		 
+
+		ui M_loc = _M;
+		ui M_pow_loc = (ui)(log2(M_loc));
+		ui64 Y_loc = Y;
+		__int64 phase1_2_jobs_tot_loc = phase1_2_jobs_tot;
+
+	#ifdef PHASE_3
+		std::queue<ui>* phase3_Q0_loc = &phase3_Q[0];
+	#endif
+		Item* src, * dst;
+
+		// do phase 1+2
+		if (t_idx < n_cores) {
+			while (1) {
+				__int64 phase1_2_job = phase1_2_curr_job_id.fetch_add(1) + 1;
+				if (phase1_2_job >= phase1_2_jobs_tot_loc) {
+					if (phase1_2_job == phase1_2_jobs_tot_loc && n_threads > n_cores) {
+						std::lock_guard<std::mutex> lock(phase1_2_mutex);
+						phase1_2_ready = true;
+						phase1_2_cv.notify_all();
+					}
+					break;
+				}
+				//printf("Thread %3lu doing job %d\n", t_idx, phase1_2_job);
+				ui64 offset = phase1_2_job * Y_loc;
+				src = d + offset;
+				dst = out + offset;
+
+				phase2_sort<Item, Reg, P1_NREG, P1_N, P1_SWITCH, P2_MERGE_UNROLL, P2_MERGE_NREG_1x, P2_MERGE_NREG_2x, P2_MERGE_NREG_3x>(src, dst, src + Y_loc, Y_loc);
+#ifdef PHASE_3
+				{
+					std::lock_guard<std::mutex> lock(cs);
+					phase3_Q0_loc->push(phase1_2_job);
+				}
+#endif
+			}
+		}
+
+		// Phase 3
+#ifdef PHASE_3
+		ui64 prev_sort_n = Y_loc;
+		ui p2_iters = (ui)(log2(P2_N) - log2(P1_N));
+		src = (p2_iters & 1) ? out : d;	
+		dst = (p2_iters & 1) ? d : out;	
+		sort_multi_thread_phase3<Item, Reg, MT_L1_BUFF_N, MT_L2_BUFF_N>(t_idx, Y_loc, &src, &dst, prev_sort_n, interim_buf);
+#endif
+
+		// Phase 4
+#ifdef PHASE_4
+		sort_multi_thread_phase4<Item, Reg, MT_L1_BUFF_N, MT_L2_BUFF_N>(t_idx, n_partitions, n_threads, n_per_thread, M_loc, M_pow_loc, interim_buf);
+#endif	// PHASE_4
 	}
 
 	template <typename Item, typename Reg, ui P1_NREG = _P1_NREG, ui P1_N = _P1_N, ui P1_SWITCH = _P1_SWITCH, ui P2_N = _P2_N, ui P2_MERGE_UNROLL = _P2_MERGE_UNROLL, ui P2_MERGE_NREG_1x = _P2_MERGE_NREG_1x, ui P2_MERGE_NREG_2x = _P2_MERGE_NREG_2x, ui P2_MERGE_NREG_3x = _P2_MERGE_NREG_3x, ui MT_L1_BUFF_N = _MT_L1_BUFF_N, ui MT_L2_BUFF_N = _MT_L2_BUFF_N>
@@ -4271,14 +4281,11 @@ namespace origami_sorter {
 		}
 
 		constexpr ui64 Y = P2_N;
+		printf("Y: %d\n", Y);
 		ui Y_pow = (ui)(log2(Y));
 		ui phase1_pow = (ui)(log2(P1_N));
 		phase1_2_jobs_tot = n_items / Y;
-#ifdef _WIN32
-		phase1_2_event = CreateEvent(NULL, true, false, NULL);		// manual reset, initially false
-#else
 		phase1_2_ready = false;
-#endif
 		phase1_2_curr_job_id = -1;
 
 #ifdef PHASE_3
@@ -4337,16 +4344,14 @@ namespace origami_sorter {
 		FOR_INIT(i, 1, n_partitions + 1, 1) pout[i] = (Item*)(pout[0]) + i * n_per_partition;
 #endif
 		hrc::time_point st = hrc::now();
+		// TODO(): Intermediate buffer assignment for k-way merge tree will be wrong for >32 threads
+		assert(n_threads <= 32);
 		FOR(t, n_cores, 1) threads[t] = new std::thread(sort_multi_thread_worker<Item, Reg>, t, Y, d, out, n_per_thread, n_threads, n_cores, n_partitions, (Item*)((char*)kway_buf + t * MB(8)));
 		if (n_threads > n_cores) {
-#ifdef _WIN32
-			WaitForSingleObject(phase1_2_event, INFINITE);
-#else
 			{
 				std::unique_lock<std::mutex> lock(phase1_2_mutex);
 				phase1_2_cv.wait(lock, [] { return phase1_2_ready; });
 			}
-#endif
 			FOR_INIT(t, n_cores, n_threads, 1) threads[t] = new std::thread(sort_multi_thread_worker<Item, Reg>, t, Y, d, out, n_per_thread, n_threads, n_cores, n_partitions, (Item*)((char*)kway_buf + t * MB(8)));
 		}
 		FOR(t, n_threads, 1) threads[t]->join();
@@ -4356,9 +4361,6 @@ namespace origami_sorter {
 
 		// cleanup
 		pthread_barrier_destroy(&barrier);
-#ifdef _WIN32
-		CloseHandle(phase1_2_event);
-#endif
 		FOR(t, n_threads, 1) delete threads[t];
 		delete[] threads;
 #ifdef PHASE_4
